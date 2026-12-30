@@ -1,0 +1,68 @@
+name: Verify Windows installer
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable version without v
+        required: true
+        type: string
+      sha256:
+        description: Expected installer SHA-256
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  install:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Download exact release and check SHA-256
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          SHA256: ${{ inputs.sha256 }}
+        run: |
+          if ($env:VERSION -notmatch '^\d+\.\d+\.\d+$' -or $env:SHA256 -notmatch '^[0-9a-fA-F]{64}$') {throw 'Invalid inputs'}
+          $file = "Talkveo-PC-$env:VERSION-x64-setup.exe"
+          gh release download "v$env:VERSION" --repo $env:GITHUB_REPOSITORY --pattern $file
+          if ($LASTEXITCODE -or (Get-FileHash $file).Hash -ne $env:SHA256) { throw 'Release digest mismatch' }
+      - name: Install, exercise the upgrade path, verify profile retention and uninstall
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          $setup = (Resolve-Path "Talkveo-PC-$env:VERSION-x64-setup.exe").Path
+          $app = "$env:LOCALAPPDATA\Talkveo PC\talkveo-desktop.exe"
+          $uninstall = "$env:LOCALAPPDATA\Talkveo PC\uninstall.exe"
+          $profileDir = "$env:LOCALAPPDATA\com.talkveo.pc"
+          $record = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Talkveo PC'
+          $protocol = 'HKCU:\Software\Classes\talkveo'
+          function Invoke-Setup($file, $arguments) {
+            $result = Start-Process -FilePath $file -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+            if ($result.ExitCode) {throw "Installer exit code $($result.ExitCode)"}
+          }
+          function Assert-Installed {
+            if ((Get-Item $app).VersionInfo.ProductVersion -ne $env:VERSION -or
+                (Get-ItemProperty $record).DisplayVersion -ne $env:VERSION) {throw 'Incorrect installed version'}
+            if ((Get-Item "$protocol\shell\open\command").GetValue('') -cne ('"' + $app + '" --google-return "%1"')) {throw 'Protocol registration failed'}
+            foreach ($path in $app, $uninstall, $setup) {
+              if ((Get-AuthenticodeSignature $path).SignerCertificate.GetCertHashString('SHA256') -ne '557E339BF8D7CDE88CD0E925CAF797C615DC7DEAC80B66F0AC3F815435F49BF3') {throw 'Wrong publisher'}
+            }
+          }
+          Invoke-Setup $setup @('/S')
+          Assert-Installed
+          $hash = (Get-FileHash $app).Hash
+          New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
+          Set-Content "$profileDir\sentinel.txt" 'keep'
+          # No earlier stable release exists. Simulate an older registration on this disposable VM.
+          Set-ItemProperty $record DisplayVersion '0.1.68'
+          Rename-Item -LiteralPath $app -NewName 'previous.exe'
+          Invoke-Setup $setup @('/S','/UPDATE')
+          Assert-Installed
+          if ((Get-FileHash $app).Hash -ne $hash -or (Get-Content "$profileDir\sentinel.txt") -ne 'keep') {throw 'Upgrade verification failed'}
+          Invoke-Setup $uninstall @('/S')
+          if ((Test-Path $app) -or (Test-Path $protocol) -or (Get-Content "$profileDir\sentinel.txt") -ne 'keep') {throw 'Uninstall verification failed'}
+          Write-Host 'Verified installation, simulated older registration, /UPDATE, profile retention and uninstall.'
